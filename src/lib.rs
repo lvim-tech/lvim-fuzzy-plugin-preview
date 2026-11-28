@@ -57,7 +57,9 @@ pub fn answer(ctx: &Value) -> Result<Value, String> {
         "host" | "pass" => json!({"op": "pass"}),
         name => match cfg["engines"][name].as_object() {
             Some(e) if e.get("kind").and_then(Value::as_str).unwrap_or("command") == "command" => command(path, name, &cfg["engines"][name], cfg),
-            Some(e) => json!({"op": "preview", "missing": [format!("engines.{name}: kind `{}` — only \"command\" can be defined", e.get("kind").and_then(Value::as_str).unwrap_or(""))]}),
+            Some(e) => {
+                json!({"op": "preview", "missing": [format!("engines.{name}: kind `{}` — only \"command\" can be defined", e.get("kind").and_then(Value::as_str).unwrap_or(""))]})
+            }
             None => json!({
                 "op": "preview",
                 "missing": [format!("types.{group}: engine \"{name}\" is neither built in (dir, table, archive, binary, hex, media, nvim, builtin, host) nor defined in [engines.{name}]")],
@@ -210,8 +212,7 @@ fn archive_tree(path: &Path, cfg: &Value) -> Value {
     match archive::tree(path) {
         Ok(mut rows) => {
             rows.truncate(cfg["archive"]["max_rows"].as_u64().unwrap_or(5000) as usize);
-            let rows: Vec<Value> =
-                rows.iter().map(|r| json!({"depth": r.depth, "name": r.name, "dir": r.dir, "size": r.size})).collect();
+            let rows: Vec<Value> = rows.iter().map(|r| json!({"depth": r.depth, "name": r.name, "dir": r.dir, "size": r.size})).collect();
             json!({"op": "preview", "body": {"type": "tree", "rows": rows}})
         }
         // a program that is not installed is said as that; any other failure is the text of the error
@@ -278,11 +279,7 @@ fn hex(path: &Path, cfg: &Value) -> Value {
             l
         })
         .collect();
-    let facts: Vec<Value> = if listview::is_binary(path) {
-        listview::binary_note(path).into_iter().map(|(k, v)| json!([k, v])).collect()
-    } else {
-        Vec::new()
-    };
+    let facts: Vec<Value> = if listview::is_binary(path) { listview::binary_note(path).into_iter().map(|(k, v)| json!([k, v])).collect() } else { Vec::new() };
     json!({"op": "preview", "facts": facts, "body": {"type": "text", "ansi": true, "lines": lines}})
 }
 
@@ -473,4 +470,3 @@ mod tests {
         assert!(answer(&json!({"call": "preview"})).is_err());
     }
 }
-
