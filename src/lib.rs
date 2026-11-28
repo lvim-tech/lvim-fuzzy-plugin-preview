@@ -67,14 +67,80 @@ pub fn answer(ctx: &Value) -> Result<Value, String> {
     })
 }
 
-/// A `kind = "command"` engine: `command` with `{}` = the file; its output is the preview.
+/// The first `max` lines of a file, read as far as they go (a huge file is not read whole into memory).
+fn plain_lines(path: &Path, max: usize) -> Vec<String> {
+    use std::io::Read;
+    let Ok(f) = std::fs::File::open(path) else { return Vec::new() };
+    // (a file with no newline is one line: it is read up to 1 MiB, not whole)
+    std::io::BufReader::new(f.take(1 << 20)).lines().map_while(Result::ok).take(max).collect()
+}
+
+/// Run `line` with `sh -c` and read its output up to `max` lines or 1 MiB, within `timeout`: past that the process (its whole group) is
+/// killed. `None` when it failed, was cut short by the time-out, or could not start; the output is kept when `max` was reached (a command
+/// such as `yes` never ends, and the lines it gave are what is wanted).
+fn run_limited(line: &str, max: usize, timeout: std::time::Duration) -> Result<Vec<u8>, String> {
+    use std::os::unix::process::CommandExt;
+    let mut child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(line)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut stdout = child.stdout.take().ok_or("no stdout")?;
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = stdout.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let until = std::time::Instant::now() + timeout;
+    let mut got: Vec<u8> = Vec::new();
+    let mut cut = false;
+    loop {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(chunk) => {
+                got.extend_from_slice(&chunk);
+                if got.len() >= 1 << 20 || got.iter().filter(|b| **b == b'\n').count() >= max {
+                    cut = true;
+                    break;
+                }
+            }
+            // the output is closed: it has ended
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // SAFETY: a signal to the process group this call started
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                let _ = child.wait();
+                return Err("timed out".into());
+            }
+        }
+    }
+    if cut {
+        // SAFETY: as above
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+        let _ = child.wait();
+        return Ok(got);
+    }
+    let st = child.wait().map_err(|e| e.to_string())?;
+    if st.success() { Ok(got) } else { Err("failed".into()) }
+}
+
+/// A `kind = "command"` engine: `command` with `{}` = the file; its output is the preview (the first `limits.max_lines` lines, within
+/// `limits.timeout_ms`).
 fn command(path: &Path, name: &str, e: &Value, cfg: &Value) -> Value {
     let template = e["command"].as_str().unwrap_or("");
     let prog = template.split_whitespace().next().unwrap_or("");
     let max = cfg["limits"]["max_lines"].as_u64().unwrap_or(500) as usize;
-    let plain = || -> Vec<String> {
-        std::fs::read_to_string(path).map(|s| s.lines().take(max).map(str::to_string).collect()).unwrap_or_default()
-    };
+    let timeout = std::time::Duration::from_millis(cfg["limits"]["timeout_ms"].as_u64().unwrap_or(3000));
+    let plain = || plain_lines(path, max);
     if prog.is_empty() || !lvim_fuzzy_plugin::have(prog) {
         return json!({
             "op": "preview",
@@ -83,18 +149,17 @@ fn command(path: &Path, name: &str, e: &Value, cfg: &Value) -> Value {
         });
     }
     let line = lvim_fuzzy_plugin::types::expand(template, path);
-    let out = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(&line)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output();
-    match out {
-        Ok(o) if o.status.success() => {
-            let lines: Vec<String> = String::from_utf8_lossy(&o.stdout).lines().take(max).map(str::to_string).collect();
+    match run_limited(&line, max, timeout) {
+        Ok(out) => {
+            let lines: Vec<String> = String::from_utf8_lossy(&out).lines().take(max).map(str::to_string).collect();
             json!({"op": "preview", "body": {"type": "text", "ansi": e["ansi"].as_bool().unwrap_or(false), "lines": lines}})
         }
-        _ => json!({
+        Err(why) if why == "timed out" => json!({
+            "op": "preview",
+            "missing": [format!("engine `{name}` timed out")],
+            "body": {"type": "text", "ansi": false, "lines": plain()},
+        }),
+        Err(_) => json!({
             "op": "preview",
             "missing": [format!("engine `{name}` failed: {line}")],
             "body": {"type": "text", "ansi": false, "lines": plain()},
@@ -233,10 +298,8 @@ fn binary(path: &Path) -> Value {
 mod tests {
     use super::*;
 
-    fn tmp(name: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("lvim-fuzzy-plugin-preview-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn tmp(name: &str) -> lvim_fuzzy_plugin::testutil::TempDir {
+        lvim_fuzzy_plugin::testutil::TempDir::new("lvim-fuzzy-plugin-preview", name)
     }
 
     /// The plugin's own default configuration, as a host would send it (plugin.toml's [config], merged by `host`).
@@ -260,6 +323,23 @@ mod tests {
     fn ask(path: &Path, cfg: Value) -> Value {
         let cfg = with(cfg);
         answer(&json!({"call": "preview", "path": path, "config": cfg})).unwrap()
+    }
+
+    /// An engine that never ends is stopped at the time-out; one that never stops writing is cut at `max_lines`.
+    #[test]
+    fn a_command_engine_is_limited_in_time_and_in_lines() {
+        let d = tmp("limits");
+        let f = d.join("a.txt");
+        std::fs::write(&f, "one\ntwo\nthree\n").unwrap();
+        let cfg = |cmd: &str| json!({"types": {"t": {"ext": ["txt"], "engine": "x"}}, "engines": {"x": {"kind": "command", "command": cmd}}, "limits": {"timeout_ms": 500, "max_lines": 5}});
+        let t = std::time::Instant::now();
+        let r = ask(&f, cfg("sleep 30 # {}"));
+        assert!(t.elapsed() < std::time::Duration::from_secs(4), "{:?}", t.elapsed());
+        assert!(r["missing"][0].as_str().unwrap().contains("timed out"), "{r}");
+        assert_eq!(r["body"]["lines"][0], "one");
+        let r = ask(&f, cfg("yes # {}"));
+        assert_eq!(r["body"]["lines"].as_array().unwrap().len(), 5, "{r}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

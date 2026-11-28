@@ -86,6 +86,7 @@ rows = 500              # how many lines of a CSV / TSV file are read
 max_rows = 5000         # how many entries of an archive are listed
 [config.limits]
 max_lines = 500         # how much of a file a command engine's output may be
+timeout_ms = 3000       # how long a command engine may run before it is stopped (the preview then says so)
 
 # One catch-all provider: the choice is the configuration above, not this file.
 [preview.any]

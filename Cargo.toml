@@ -5,7 +5,7 @@ edition = "2024"
 license = "BSD-3-Clause"
 description = "The preview provider plugin of the lvim tools: it COMPUTES the previews (a directory, a CSV / TSV table, an archive, a binary file ...); lvim-fuzzy-ui draws them"
 repository = "https://github.com/lvim-tech/lvim-fuzzy-plugin-preview"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [lib]
 name = "lvim_fuzzy_plugin_preview"
@@ -21,6 +21,7 @@ lvim-fuzzy-ui = { git = "https://github.com/lvim-tech/lvim-fuzzy-ui.git" }
 # writes its own plugin.toml into the shared plugins directory (the plugin ships inside lfz and lvc)
 lvim-fuzzy-plugin = { git = "https://github.com/lvim-tech/lvim-fuzzy-plugin.git", default-features = false }
 serde_json = "1"
+libc = "0.2"
 
 [dev-dependencies]
 toml = "0.9"
