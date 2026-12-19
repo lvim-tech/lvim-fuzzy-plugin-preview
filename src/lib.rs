@@ -49,7 +49,7 @@ pub fn answer(ctx: &Value) -> Result<Value, String> {
         "dir" => dir(path, cfg),
         "table" => table(path, cfg),
         "archive" => archive_tree(path, cfg),
-        "binary" => binary(path),
+        "binary" => binary(path, ctx),
         "hex" => hex(path, cfg),
         "media" => media_preview(path, ctx),
         // the tool is told how to show the file; it carries it out
@@ -283,12 +283,15 @@ fn hex(path: &Path, cfg: &Value) -> Value {
     json!({"op": "preview", "facts": facts, "body": {"type": "text", "ansi": true, "lines": lines}})
 }
 
-fn binary(path: &Path) -> Value {
+fn binary(path: &Path, ctx: &Value) -> Value {
     if !listview::is_binary(path) {
         return json!({"op": "pass"});
     }
     let facts: Vec<Value> = listview::binary_note(path).into_iter().map(|(k, v)| json!([k, v])).collect();
-    json!({"op": "preview", "facts": facts})
+    // the facts only: the file's icon, big, under them (nothing else of it is shown)
+    let px = |i: usize, d: u64| ctx["max_px"].get(i).and_then(Value::as_u64).unwrap_or(d).clamp(16, 8192) as u32;
+    let picture = media::icon_json(path, (px(0, 1000), px(1, 800))).unwrap_or(Value::Null);
+    json!({"op": "preview", "facts": facts, "picture": picture})
 }
 
 #[cfg(test)]
